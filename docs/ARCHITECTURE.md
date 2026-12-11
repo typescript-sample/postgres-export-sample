@@ -1,81 +1,90 @@
-# Architecture
+# Architecture and Runtime Flow
 
 ## Architectural shape
 
-The project is a batch job assembled from small libraries. `src/app.ts` owns orchestration; the libraries own the reusable infrastructure tasks.
+This is a single-process, single-purpose export application. The repository contains one executable entry point and one domain-model directory; it does not contain HTTP routes, controllers, a service API, a message consumer, or a migration layer.
+
+The main responsibilities are separated by file and dependency:
+
+| Concern | Current owner |
+|---|---|
+| Application orchestration | `src/app.ts` |
+| Runtime configuration | `src/config.ts` |
+| User export model | `src/user/index.ts` |
+| PostgreSQL access | `pg` `Pool`, passed to `pg-exporter` |
+| Query/export processing | `pg-exporter` `ExportService`, `select`, and `Statement` |
+| CSV formatting and file writing | `export-kit` `CSVFormatter`, `createWriteStream`, and `FileWriter` |
+| File logging | `logger-core` `createFileLogger` and log writers from `export-kit` |
+| Configuration merge | `config-plus` `merge` |
+
+## Runtime flow
 
 ```mermaid
 flowchart TD
-    ENV[.env / process.env] --> CFG[config-plus]
-    DEFAULT[src/config.ts] --> CFG
-    CFG --> APP[src/app.ts]
-    APP --> POOL[pg Pool]
-    APP --> QB[QueryBuilder]
-    QB --> SQL[select export_users using userModel]
-    POOL --> EXP[pg-exporter ExportService]
-    SQL --> EXP
-    MODEL[src/user/index.ts: userModel] --> EXP
-    MODEL --> FMT[export-kit CSVFormatter]
-    EXP --> FMT
-    FMT --> WRITER[export-kit FileWriter]
-    WRITER --> CSV[(out_dir/*.csv)]
-    APP --> LOG[logger-core + export-kit log writers]
-    LOG --> LOGFILES[(log/*.txt)]
+    A[Execute src/app.ts] --> B[dotenv.config]
+    B --> C[Merge config, process.env, and environment overrides]
+    C --> D[exportData]
+    D --> E[Create timestamped info and error log writers]
+    E --> F[Create file logger]
+    F --> G[Create PostgreSQL Pool]
+    G --> H[Create QueryBuilder]
+    H --> I[Create CSVFormatter for User]
+    I --> J[Create output write stream and FileWriter]
+    J --> K[Log export start]
+    K --> L[Write configured CSV header]
+    L --> M[ExportService.export]
+    M --> N[Log exported row count]
+    M --> O[Catch and log export error]
+    N --> P[Finally: close pool and log writers]
+    O --> P
 ```
 
-## Component responsibilities
+`exportData()` is called at module scope at the end of `src/app.ts`. This means the module is not safe to import as a passive helper: importing it starts the workflow.
 
-### `src/app.ts`
+## Query construction
 
-- Loads environment variables and merges configuration.
-- Creates timestamped error and information log writers.
-- Creates the `logger-core` file logger.
-- Creates a PostgreSQL `Pool`.
-- Creates the query builder, CSV formatter, output stream and file writer.
-- Writes the CSV header, invokes `ExportService.export()`, logs the exported count, and closes resources.
+`QueryBuilder` is declared in `src/app.ts`:
 
-It should remain a composition layer. New domain-specific SQL should normally live in a query builder, while row definitions and metadata should live in a domain module.
+- Its constructor binds `this.build` to the instance.
+- `build(cxt?: any)` returns a resolved `Promise<Statement>`.
+- The statement's query is created by `select("export_users", userSchema)`.
+- The current method does not read or use `cxt`.
 
-### `src/config.ts`
+The selection model is imported from `src/user/index.ts`. No application-level `WHERE`, `ORDER BY`, user-supplied filter, or table-selection logic is visible in the current source. Do not invent the internal SQL or the `Statement` contract; inspect the installed `pg-exporter` package before extending query behavior.
 
-Defines the default service name, logger options, file output settings, PostgreSQL pool configuration, and log file locations. The `environments` object currently contains `sit` and `prd` overrides.
+## Export construction
 
-### `src/user/index.ts`
+`exportData()` creates these objects:
 
-Defines two related artifacts:
+1. A `Pool` from `pg`, configured with `cfg.db`.
+2. A `CSVFormatter<User>` using `userSchema` and a comma separator.
+3. An output write stream for the configured directory and timestamped filename.
+4. A `FileWriter` wrapping that stream.
+5. An `ExportService<User>` constructed with the pool, filename, query builder, formatter, writer, user model, `logger.info`, and the numeric argument `10000`.
 
-- `User`: the compile-time TypeScript shape for one exported row.
-- `userModel`: a `onecore` `Attributes` object describing keys, lengths, types and database column aliases for formatting/mapping.
+The application writes `cfg.file.header` before invoking `exporter.export()`. The returned number is logged as the total exported count.
 
-The same `userModel` is imported by `app.ts` and reused for SQL selection, CSV formatting and the exporter.
+The source shows that `10000` is passed as the final `ExportService` argument, but it does not include the third-party constructor definition. Verify the library contract before describing or changing the exact meaning of that argument.
 
-### `pg-exporter`
+## Resource and error handling
 
-Owns the PostgreSQL export flow. The application supplies the pool, query builder, model metadata, formatter, writer, progress callback and progress interval. Its design is streaming-oriented; do not replace it with an all-rows-in-memory query without a requirement-driven reason.
+- The export body is inside `try`/`catch`/`finally`.
+- The catch block writes a message through `logger.error` and converts the error with `toString` from `export-kit`.
+- The catch block does not rethrow the error in the visible application code.
+- The `finally` block awaits `pool.end()` and ends both log writers.
+- The source does not explicitly end the CSV `FileWriter`/write stream. Its lifecycle may be managed by `ExportService` or `FileWriter`; inspect those dependency contracts before changing this behavior.
 
-### `export-kit`
+## Configuration boundary
 
-Owns output formatting and writing. This application uses `CSVFormatter`, `FileWriter`, `createWriteStream`, `createLogWriter`, `getPrefix`, `timeToString` and `toString`.
+`src/config.ts` provides defaults for service name, logging, CSV output, database connection, and log file naming. It also defines `sit` and `prd` overrides. `src/app.ts` loads dotenv values and passes `config`, `process.env`, the `environments` map, and `process.env.ENV` to `config-plus` `merge`.
 
-### `logger-core`
+The `service` setting is present in the configuration object but is not referenced elsewhere in the supplied `src/app.ts`.
 
-Creates the application logger using the configured logger options and the two file-writer callbacks.
+## Extension principles
 
-### `config-plus`
-
-Merges defaults, the selected environment profile and environment variables. Keep environment-specific values in `src/config.ts` and secrets in environment variables, not in committed source.
-
-## Dependency direction
-
-Keep the dependency direction simple:
-
-- The application imports and composes infrastructure libraries.
-- The domain module defines the exported data contract and metadata.
-- The query builder depends on the domain metadata to build its selection.
-- The formatter and exporter consume the same metadata.
-
-Avoid making the domain model depend on the application entry point. Avoid placing output-specific formatting logic inside SQL construction.
-
-## Why metadata is shared
-
-The `userModel` prevents the database selection and CSV formatter from each maintaining a separate field list. When adding or renaming a field, update the model, TypeScript interface and CSV header as one change. Confirm the exact behavior of metadata fields against the locked library versions when introducing a new metadata option.
+- Keep orchestration in `src/app.ts` unless the requested change makes a clear case for a separate module.
+- Keep database/export field metadata in `src/user/index.ts`.
+- Keep runtime settings in `src/config.ts`.
+- Keep query-specific rules in `QueryBuilder`; keep CSV serialization in the formatter/model boundary.
+- Preserve cleanup for resources that are opened during export.
+- Avoid adding application layers that do not solve a real requirement in this small sample.

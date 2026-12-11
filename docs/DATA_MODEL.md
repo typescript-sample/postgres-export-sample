@@ -1,8 +1,8 @@
-# Data Model and Database Mapping
+# Database Schema and TypeScript Export Model
 
-## Supplied PostgreSQL schema
+## Database table
 
-The application is designed around this table definition:
+The supplied database design is:
 
 ```sql
 create table export_users (
@@ -16,11 +16,17 @@ create table export_users (
 );
 ```
 
-Important PostgreSQL detail: `createdDate` is unquoted in the DDL. PostgreSQL folds unquoted identifiers to lowercase, so the physical column name is `createddate`. The model's explicit `column: "createddate"` mapping agrees with that behavior.
+The table contains six columns. Only `id` is declared `NOT NULL`; it is also the primary key. The other five columns are nullable in this DDL.
 
-## Current TypeScript interface
+## Current TypeScript representation
 
-Defined in `src/user/index.ts`:
+`src/user/index.ts` exports:
+
+- `User`, the application-facing TypeScript interface.
+- `userModel`, an `Attributes` object from `onecore`, used by the query selection and CSV formatter.
+- `toString`, assigned to the `createdDate` attribute's `getString` callback.
+
+The interface currently is:
 
 ```ts
 export interface User {
@@ -33,15 +39,14 @@ export interface User {
 }
 ```
 
-## Current `onecore` metadata
-
-Also defined in `src/user/index.ts`:
+The current attribute metadata is:
 
 ```ts
 export const userModel: Attributes = {
   id: {
     key: true,
     length: 11,
+    required: true,
   },
   username: {
     length: 10,
@@ -66,46 +71,68 @@ export const userModel: Attributes = {
 }
 ```
 
-`toString(v)` calls `v.toISOString()`.
+`toString(v)` returns `v.toISOString()`.
 
-## Field mapping and discrepancies
+## Field mapping and differences
 
-| Field | PostgreSQL | TypeScript interface | `userModel` metadata | Observation |
+| Database column | SQL definition | TypeScript interface | Current `userModel` metadata | Observation |
 |---|---|---|---|---|
-| `id` | `varchar(45) NOT NULL PRIMARY KEY` | required `string` | `key: true`, `length: 11` | Key metadata is present; metadata length is shorter than the database width. |
-| `username` | nullable `varchar(45)` | required `string` | `required: true`, `length: 10` | Database permits `NULL`, while TypeScript and metadata require a value. |
-| `email` | nullable `varchar(45)` | optional `string` | `length: 31` | Optionality agrees; metadata length is shorter than the database width. |
-| `phone` | nullable `varchar(45)` | optional `string` | `length: 20` | Optionality agrees; metadata length is shorter than the database width. |
-| `status` | nullable `varchar(45)` | optional `boolean` | `type: "boolean"`, `length: 5` | Important type mismatch: PostgreSQL returns this column as text for a `varchar` column, while the TypeScript contract declares boolean. |
-| `createdDate` / `createddate` | nullable `timestamptz` | optional `string` | `type: "date"`, alias `createddate`, custom `getString` | The custom formatter expects a value with `toISOString()`, normally a JavaScript `Date` with the default `pg` timestamp parser. The interface says `string`, which conflicts with that runtime expectation. The database stores a timestamp with time zone, not a date-only value. |
+| `id` | `varchar(45) not null primary key` | `string` (required) | `key: true`, `required: true`, `length: 11` | Required/key intent aligns; metadata length `11` differs from SQL width `45`. |
+| `username` | `varchar(45)` (nullable) | `string` (required) | `required: true`, `length: 10` | Nullability/requiredness differ; metadata length `10` differs from SQL width `45`. |
+| `email` | `varchar(45)` (nullable) | `string` (optional) | `length: 31` | Optionality aligns; metadata length `31` differs from SQL width `45`. |
+| `phone` | `varchar(45)` (nullable) | `string` (optional) | `length: 20` | Optionality aligns; metadata length `20` differs from SQL width `45`. |
+| `status` | `varchar(45)` (nullable) | `boolean` (optional) | `length: 5`, `type: "boolean"` | Type representation differs: database text versus TypeScript/attribute Boolean. Metadata length `5` differs from SQL width `45`. |
+| `createdDate` / `createddate` | `timestamptz` (nullable) | `string` (optional) | `length: 10`, `type: "date"`, `column: "createddate"`, `getString: toString` | The model uses a date conversion callback and maps the database column to lowercase. Metadata length `10` is not the SQL type width. |
 
-### Required decisions before extending the model
+### Important: `status` is not settled by the current source
 
-1. **`status`:** determine whether the database stores values such as `true`/`false`, or domain codes such as `ACTIVE`/`INACTIVE`. Do not infer this from the column name. Then choose one consistent contract: change the database column to PostgreSQL `boolean`, keep a string/code contract, or add an explicit conversion layer. Check how the installed `CSVFormatter` handles `type: "boolean"` with a PostgreSQL string value before relying on implicit coercion.
-2. **`createdDate`:** decide whether the exported CSV should contain a full ISO timestamp or a date-only value. `toISOString()` emits a timestamp. If the custom conversion remains, type the raw value as `Date` (or transform it explicitly before formatting) rather than declaring it as a string without conversion.
-3. **`username`:** decide whether `NULL` is actually allowed. Either make the database column `NOT NULL` / enforce the value in data, or represent nullability consistently in the interface and metadata.
-4. **Lengths:** current metadata lengths (11, 10, 31 and 20) do not match the SQL widths (45). A metadata `length` value does not alter the PostgreSQL column definition. Check how the locked `onecore`/`export-kit` versions use these values and align them with the intended export format; do not assume they are harmless or that they change SQL constraints.
-5. **`id`:** the DDL guarantees a non-null primary key. Consider explicitly declaring `required: true` in metadata if that is required by the installed metadata/formatter contract; do not change it without checking the library's `key` semantics.
+The DDL says `status varchar(45)`, but the current application says `status?: boolean` and marks the attribute as `type: "boolean"`. This may be intentional if the column stores Boolean-like values, or it may be an outdated mapping. The source does not define the allowed status values.
 
-## CSV header contract
+Do not assume the database stores only `true`/`false`, and do not silently change the field to a string or Boolean when implementing an unrelated feature. For a change that depends on status semantics, ask for or inspect the actual allowed values and decide the database, TypeScript, and CSV representation together.
 
-`src/config.ts` currently contains:
+### Other nullability differences
 
-```ts
-header: "id,username,email,phone,status,createddate\n"
+The database allows `username` to be null, but the TypeScript interface declares it as a required `string` and the attribute model marks it `required: true`. Do not assume all database rows have a username unless that is an application invariant outside the supplied DDL.
+
+### Attribute `length` metadata
+
+The `userModel` lengths (`11`, `10`, `31`, `20`, `5`, and `10`) do not match the SQL definitions. The supplied repository does not include the implementation of `onecore.Attributes` or `CSVFormatter`, so this document does not claim these values enforce database constraints or CSV truncation. Preserve their existing meaning only after checking the installed dependency contract; do not copy them as if they were SQL column widths.
+
+## PostgreSQL column-name behavior
+
+The DDL uses the unquoted identifier `createdDate`. PostgreSQL folds unquoted identifiers to lowercase, so the stored column name is `createddate`. This matches:
+
+- `column: "createddate"` in `userModel`.
+- `createddate` in the configured CSV header.
+
+If the database was created using a quoted identifier (`"createdDate"`) instead, that would be a different, case-sensitive column name. The provided DDL does not quote it.
+
+## CSV output contract
+
+`src/config.ts` defines the header as:
+
+```text
+id,username,email,phone,status,createddate
 ```
 
-The header is in the same intended order as the `userModel` properties. The header uses the physical PostgreSQL column spelling `createddate`, while the TypeScript property is `createdDate`. Keep the header, model order and actual formatter output aligned.
+The formatter is created in `src/app.ts` as `new CSVFormatter<User>(userSchema, ",")`. The model is therefore part of the CSV output contract, and the header is maintained separately as a configuration string.
 
-## Rules for future schema changes
+When changing exported fields, keep these in sync:
 
-When adding, removing or renaming a field, review all of the following in one change:
+1. Database column/query selection.
+2. `User` interface.
+3. `userModel` metadata and any conversion callback.
+4. CSV header names and order.
 
-1. PostgreSQL DDL / migration.
-2. `User` (or the new row interface) in the domain module.
-3. `Attributes` metadata, including `column`, `type`, `required`, `key`, and relevant length/format details.
-4. Query selection and any SQL aliases.
-5. CSV header and formatter output order.
-6. Tests or representative exported rows, including null and edge-case values.
+The `createdDate` callback calls `toISOString()`, which produces an ISO date-time string when passed a JavaScript `Date` value. Verify the actual value type supplied by the PostgreSQL/export library before changing this conversion.
 
-Do not assume that the TypeScript property name, physical database column name and CSV header must be identical. Make intentional mappings explicit.
+## Change checklist
+
+Before changing the data model:
+
+- Confirm the requested SQL type and nullability.
+- Confirm whether TypeScript should represent the value as required/optional and its intended runtime type.
+- Verify the expected `onecore.Attributes` semantics for `type`, `length`, `column`, and `getString`.
+- Verify how `pg-exporter` and `CSVFormatter` read the model.
+- Update the CSV header and preserve column order.
+- Add tests for null values and serialization when a test setup is available.

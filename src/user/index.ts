@@ -15,6 +15,7 @@ export const userModel: Attributes = {
   id: {
     key: true,
     length: 11,
+    required: true,
   },
   username: {
     length: 10,
